@@ -1,0 +1,123 @@
+--- a/BBDown/BBDownLoginUtil.cs
++++ b/BBDown/BBDownLoginUtil.cs
+@@ -2,6 +2,8 @@
+ using System;
+ using System.IO;
+ using System.Threading.Tasks;
++using System.Collections.Generic;
++using System.Linq;
+ using static BBDown.BBDownUtil;
+ using static BBDown.Core.Logger;
+ using System.Text;
+@@ -64,9 +66,36 @@
+                     else
+                     {
+                         string cc = JsonDocument.Parse(w).RootElement.GetProperty("data").GetProperty("url").ToString();
+-                        Log("登录成功: SESSDATA=" + GetQueryString("SESSDATA", cc));
++                        string cookieStr;
++                        if (!string.IsNullOrEmpty(GetQueryString("SESSDATA", cc)))
++                        {
++                            // 旧流程: 登录成功后的返回 URL 查询串本身就是 Cookie
++                            cookieStr = cc[(cc.IndexOf('?') + 1)..].Replace("&", ";");
++                        }
++                        else if (!string.IsNullOrEmpty(GetQueryString("ticket", cc)))
++                        {
++                            // 新流程: 返回的只是有效期极短的一次性跨域 ticket,
++                            // 必须访问跨域确认地址, 从 Set-Cookie 响应头里收下真正的登录态
++                            Log("登录成功, 正在用跨域 ticket 换取 Cookie...");
++                            var cookies = await ExchangeCrossDomainTicketAsync(GetQueryString("ticket", cc), GetQueryString("gourl", cc));
++                            if (!cookies.ContainsKey("SESSDATA"))
++                            {
++                                LogError("换取 Cookie 失败: 未收到 SESSDATA, 请重新执行登录指令.");
++                                File.Delete("qrcode.png");
++                                break;
++                            }
++                            cookieStr = string.Join(";", cookies.Select(kv => $"{kv.Key}={kv.Value}"));
++                        }
++                        else
++                        {
++                            LogError("登录返回内容无法识别, 请重新执行登录指令.");
++                            File.Delete("qrcode.png");
++                            break;
++                        }
+                         //导出cookie, 转义英文逗号 否则部分场景会出问题
+-                        File.WriteAllText(Path.Combine(Program.APP_DIR, "BBDown.data"), cc[(cc.IndexOf('?') + 1)..].Replace("&", ";").Replace(",", "%2C"));
++                        cookieStr = cookieStr.Replace(",", "%2C");
++                        Log("登录成功: SESSDATA=" + GetQueryString("SESSDATA", cookieStr));
++                        File.WriteAllText(Path.Combine(Program.APP_DIR, "BBDown.data"), cookieStr);
+                         File.Delete("qrcode.png");
+                         break;
+                     }
+@@ -75,7 +104,71 @@
+             catch (Exception e) { LogError(e.Message); }
+         }
+ 
+-        public static async Task LoginTV()
++        /// <summary>
++    /// 用扫码登录返回的跨域 ticket 换取真实登录 Cookie:
++    /// 访问 passport 的 crossDomain 地址(手动跟随重定向), 收集每一跳响应头中的 Set-Cookie.
++    /// </summary>
++    private static async Task<Dictionary<string, string>> ExchangeCrossDomainTicketAsync(string ticket, string gourl)
++    {
++        var cookies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
++        if (string.IsNullOrEmpty(gourl)) gourl = "https://www.bilibili.com";
++        string t = Uri.EscapeDataString(ticket);
++        string g = Uri.EscapeDataString(gourl);
++        string[] urls =
++        {
++            $"https://passport.biligame.com/x/passport-login/web/crossDomain?ticket={t}&gourl={g}",
++            $"https://passport.bilibili.com/x/passport-login/web/crossDomain?ticket={t}&gourl={g}",
++            $"https://passport.biligame.com/crossDomain?ticket={t}&gourl={g}",
++        };
++        using var handler = new HttpClientHandler
++        {
++            AllowAutoRedirect = false,
++            UseCookies = false,
++            AutomaticDecompression = System.Net.DecompressionMethods.All
++        };
++        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
++        foreach (string start in urls)
++        {
++            string current = start;
++            for (int hop = 0; hop < 8 && !string.IsNullOrEmpty(current); hop++)
++            {
++                using var req = new HttpRequestMessage(HttpMethod.Get, current);
++                req.Headers.TryAddWithoutValidation("User-Agent", HTTPUtil.UserAgent);
++                req.Headers.TryAddWithoutValidation("Referer", "https://passport.bilibili.com/");
++                HttpResponseMessage resp;
++                try { resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead); }
++                catch (Exception e) { LogDebug("跨域确认请求失败: {0}", e.Message); break; }
++                using (resp)
++                {
++                    if (resp.Headers.TryGetValues("Set-Cookie", out var values))
++                    {
++                        foreach (string v in values)
++                        {
++                            string pair = v.Split(';')[0];
++                            int idx = pair.IndexOf('=');
++                            if (idx <= 0) continue;
++                            string name = pair[..idx].Trim();
++                            string value = pair[(idx + 1)..].Trim();
++                            if (name.Length > 0 && value.Length > 0) cookies[name] = value;
++                        }
++                    }
++                    if (cookies.ContainsKey("SESSDATA")) break;
++                    if ((int)resp.StatusCode is >= 300 and < 400 && resp.Headers.Location != null)
++                    {
++                        current = resp.Headers.Location.IsAbsoluteUri
++                            ? resp.Headers.Location.ToString()
++                            : new Uri(new Uri(current), resp.Headers.Location).ToString();
++                        continue;
++                    }
++                    break;
++                }
++            }
++            if (cookies.ContainsKey("SESSDATA")) break;
++        }
++        return cookies;
++    }
++
++    public static async Task LoginTV()
+         {
+             try
+             {
